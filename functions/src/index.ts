@@ -1,7 +1,12 @@
-import {onRequest} from "firebase-functions/v2/https";
+import {onRequest, onCall, HttpsError} from "firebase-functions/v2/https";
 import {defineSecret} from "firebase-functions/params";
 import * as jwt from "jsonwebtoken";
 import * as crypto from "crypto";
+import {initializeApp} from "firebase-admin/app";
+import {getFirestore, FieldValue} from "firebase-admin/firestore";
+import {getDatabase} from "firebase-admin/database";
+
+initializeApp();
 
 const APPLE_PRIVATE_KEY = defineSecret("APPLE_PRIVATE_KEY");
 const APPLE_KEY_ID = defineSecret("APPLE_KEY_ID");
@@ -135,3 +140,131 @@ export const getCredits = onRequest(
     });
   }
 );
+
+const CODE_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+/**
+ * Generates a random 6-character alphanumeric code.
+ * @return {string} The generated code.
+ */
+function generateCode(): string {
+  let code = "";
+  const bytes = crypto.randomBytes(6);
+  for (let i = 0; i < 6; i++) {
+    code += CODE_CHARS[bytes[i] % CODE_CHARS.length];
+  }
+  return code;
+}
+
+type RateLimitEntry = { count: number; windowStart: number };
+const rateLimitStore = new Map<string, RateLimitEntry>();
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX = 10;
+
+/**
+ * Returns true if the given IP has exceeded the rate limit.
+ * @param {string} ip - The caller's IP address.
+ * @return {boolean} Whether the request should be blocked.
+ */
+function isRateLimited(ip: string): boolean {
+  const now = Date.now();
+  const entry = rateLimitStore.get(ip);
+  if (!entry || now - entry.windowStart > RATE_LIMIT_WINDOW_MS) {
+    rateLimitStore.set(ip, {count: 1, windowStart: now});
+    return false;
+  }
+  if (entry.count >= RATE_LIMIT_MAX) return true;
+  entry.count++;
+  return false;
+}
+
+export const validateShareCode = onRequest(async (req, res) => {
+  res.set("Access-Control-Allow-Origin", "*");
+
+  if (req.method === "OPTIONS") {
+    res.set("Access-Control-Allow-Methods", "GET");
+    res.set("Access-Control-Allow-Headers", "Content-Type");
+    res.status(204).send("");
+    return;
+  }
+
+  if (req.method !== "GET") {
+    res.status(405).json({valid: false});
+    return;
+  }
+
+  const forwarded = req.headers["x-forwarded-for"] as string | undefined;
+  const ip =
+    forwarded?.split(",")[0].trim() ?? req.socket.remoteAddress ?? "unknown";
+
+  if (isRateLimited(ip)) {
+    res.status(429).json({valid: false, error: "Too many requests"});
+    return;
+  }
+
+  // Expect path like /ABCDEF or /validateShareCode/ABCDEF
+  const code = req.path.split("/").filter(Boolean).pop() ?? "";
+  if (!/^[A-Z0-9]{6}$/.test(code)) {
+    res.status(400).json({valid: false});
+    return;
+  }
+
+  const snap = await getFirestore().collection("shareCodes").doc(code).get();
+  if (!snap.exists) {
+    res.json({valid: false});
+    return;
+  }
+
+  const data = snap.data() ?? {};
+  res.json({
+    valid: true,
+    ownerUID: data.ownerUID as string,
+    permissions: data.permissions as string[],
+  });
+});
+
+export const createShareCode = onCall(async (request) => {
+  if (!request.auth) {
+    throw new HttpsError("unauthenticated", "Must be signed in.");
+  }
+
+  const uid = request.auth.uid;
+  const db = getFirestore();
+
+  // Find a collision-free code
+  let code = "";
+  for (;;) {
+    const candidate = generateCode();
+    const snap = await db.collection("shareCodes").doc(candidate).get();
+    if (!snap.exists) {
+      code = candidate;
+      break;
+    }
+  }
+
+  const userRef = db.collection("users").doc(uid);
+  const userSnap = await userRef.get();
+  const userData = userSnap.exists ? userSnap.data() : undefined;
+  const oldCode = userData?.shareCode as string | undefined;
+
+  // Delete old code document if present
+  if (oldCode) {
+    await db.collection("shareCodes").doc(oldCode).delete();
+  }
+
+  const batch = db.batch();
+
+  batch.set(db.collection("shareCodes").doc(code), {
+    ownerUID: uid,
+    permissions: ["queue"],
+    createdAt: FieldValue.serverTimestamp(),
+  });
+
+  batch.set(userRef, {shareCode: code}, {merge: true});
+
+  await batch.commit();
+
+  await getDatabase().ref(`users/${uid}/shareCode`).set(code);
+
+  return {code};
+});
