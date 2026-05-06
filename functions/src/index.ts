@@ -141,6 +141,78 @@ export const getCredits = onRequest(
   }
 );
 
+export const getArtwork = onRequest(
+  {secrets: [GENIUS_ACCESS_TOKEN]},
+  async (req, res) => {
+    res.set("Access-Control-Allow-Origin", "*");
+
+    if (req.method === "OPTIONS") {
+      res.set("Access-Control-Allow-Methods", "GET");
+      res.set("Access-Control-Allow-Headers", "Content-Type");
+      res.status(204).send("");
+      return;
+    }
+
+    const {title, artist} = req.query as {title?: string; artist?: string};
+    if (!title) {
+      res.status(400).json({error: "Missing required query param: title"});
+      return;
+    }
+
+    const token = GENIUS_ACCESS_TOKEN.value();
+    const headers = {Authorization: `Bearer ${token}`};
+    const query = artist ? `${title} ${artist}` : title;
+
+    const searchRes = await fetch(
+      `https://api.genius.com/search?q=${encodeURIComponent(query)}`,
+      {headers}
+    );
+
+    if (!searchRes.ok) {
+      res.status(502).json({
+        error: "Genius search failed",
+        status: searchRes.status,
+      });
+      return;
+    }
+
+    type SearchResult = {
+      id: number;
+      title: string;
+      // eslint-disable-next-line camelcase
+      song_art_image_url: string;
+      // eslint-disable-next-line camelcase
+      song_art_image_thumbnail_url: string;
+      // eslint-disable-next-line camelcase
+      header_image_url: string;
+      // eslint-disable-next-line camelcase
+      header_image_thumbnail_url: string;
+      // eslint-disable-next-line camelcase
+      primary_artist: {name: string};
+    };
+    const searchData = await searchRes.json() as {
+      response: {hits: Array<{result: SearchResult}>}
+    };
+
+    const hits = searchData.response.hits;
+    if (hits.length === 0) {
+      res.status(404).json({error: "No results found"});
+      return;
+    }
+
+    const top = hits[0].result;
+    res.json({
+      id: top.id,
+      title: top.title,
+      artist: top.primary_artist.name,
+      song_art_image_url: top.song_art_image_url,
+      song_art_image_thumbnail_url: top.song_art_image_thumbnail_url,
+      header_image_url: top.header_image_url,
+      header_image_thumbnail_url: top.header_image_thumbnail_url,
+    });
+  }
+);
+
 const CODE_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 
 /**
