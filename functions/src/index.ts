@@ -142,7 +142,6 @@ export const getCredits = onRequest(
 );
 
 export const getArtwork = onRequest(
-  {secrets: [GENIUS_ACCESS_TOKEN]},
   async (req, res) => {
     res.set("Access-Control-Allow-Origin", "*");
 
@@ -159,56 +158,45 @@ export const getArtwork = onRequest(
       return;
     }
 
-    const token = GENIUS_ACCESS_TOKEN.value();
-    const headers = {Authorization: `Bearer ${token}`};
     const query = artist ? `${title} ${artist}` : title;
+    const url = `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&media=music&entity=song&limit=1`;
 
-    const searchRes = await fetch(
-      `https://api.genius.com/search?q=${encodeURIComponent(query)}`,
-      {headers}
-    );
+    const searchRes = await fetch(url);
 
     if (!searchRes.ok) {
       res.status(502).json({
-        error: "Genius search failed",
+        error: "iTunes search failed",
         status: searchRes.status,
       });
       return;
     }
 
-    type SearchResult = {
-      id: number;
-      title: string;
-      // eslint-disable-next-line camelcase
-      song_art_image_url: string;
-      // eslint-disable-next-line camelcase
-      song_art_image_thumbnail_url: string;
-      // eslint-disable-next-line camelcase
-      header_image_url: string;
-      // eslint-disable-next-line camelcase
-      header_image_thumbnail_url: string;
-      // eslint-disable-next-line camelcase
-      primary_artist: {name: string};
+    type ItunesResult = {
+      trackId: number;
+      trackName: string;
+      artistName: string;
+      artworkUrl100: string;
+      artworkUrl60: string;
     };
     const searchData = await searchRes.json() as {
-      response: {hits: Array<{result: SearchResult}>}
+      resultCount: number;
+      results: ItunesResult[];
     };
 
-    const hits = searchData.response.hits;
-    if (hits.length === 0) {
+    if (searchData.resultCount === 0) {
       res.status(404).json({error: "No results found"});
       return;
     }
 
-    const top = hits[0].result;
+    const top = searchData.results[0];
+    const artworkUrl600 = top.artworkUrl100.replace("100x100", "600x600");
     res.json({
-      id: top.id,
-      title: top.title,
-      artist: top.primary_artist.name,
-      song_art_image_url: top.song_art_image_url,
-      song_art_image_thumbnail_url: top.song_art_image_thumbnail_url,
-      header_image_url: top.header_image_url,
-      header_image_thumbnail_url: top.header_image_thumbnail_url,
+      id: top.trackId,
+      title: top.trackName,
+      artist: top.artistName,
+      artworkUrl600,
+      artworkUrl100: top.artworkUrl100,
+      artworkUrl60: top.artworkUrl60,
     });
   }
 );
