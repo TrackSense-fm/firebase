@@ -201,7 +201,7 @@ export const getArtwork = onRequest(
   }
 );
 
-const CODE_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
 /**
  * Generates a random 6-character alphanumeric code.
@@ -264,7 +264,7 @@ export const validateShareCode = onRequest(async (req, res) => {
 
   // Expect path like /ABCDEF or /validateShareCode/ABCDEF
   const code = req.path.split("/").filter(Boolean).pop() ?? "";
-  if (!/^[A-Z0-9]{6}$/.test(code)) {
+  if (!/^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}$/.test(code)) {
     res.status(400).json({valid: false});
     return;
   }
@@ -325,6 +325,88 @@ export const createShareCode = onCall(async (request) => {
   await batch.commit();
 
   await getDatabase().ref(`users/${uid}/shareCode`).set(code);
+
+  return {code};
+});
+
+function generateAuthCodeString(): string {
+  let code = "";
+  const bytes = crypto.randomBytes(8);
+  for (let i = 0; i < 8; i++) {
+    code += CODE_CHARS[bytes[i] % CODE_CHARS.length];
+  }
+  return code;
+}
+
+export const validateAuthCode = onRequest(async (req, res) => {
+  res.set("Access-Control-Allow-Origin", "*");
+
+  if (req.method === "OPTIONS") {
+    res.set("Access-Control-Allow-Methods", "GET");
+    res.set("Access-Control-Allow-Headers", "Content-Type");
+    res.status(204).send("");
+    return;
+  }
+
+  if (req.method !== "GET") {
+    res.status(405).json({valid: false});
+    return;
+  }
+
+  const forwarded = req.headers["x-forwarded-for"] as string | undefined;
+  const ip =
+    forwarded?.split(",")[0].trim() ?? req.socket.remoteAddress ?? "unknown";
+
+  if (isRateLimited(ip)) {
+    res.status(429).json({valid: false, error: "Too many requests"});
+    return;
+  }
+
+  const {uid, code} = req.query as {uid?: string; code?: string};
+  if (!uid || !code) {
+    res.status(400).json({valid: false, error: "Missing required params: uid, code"});
+    return;
+  }
+
+  if (!/^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{8}$/.test(code)) {
+    res.status(400).json({valid: false});
+    return;
+  }
+
+  const snap = await getDatabase().ref(`users/${uid}/authCode`).get();
+  if (!snap.exists()) {
+    res.json({valid: false});
+    return;
+  }
+
+  const {codeHash, generatedAt} = snap.val() as {
+    codeHash: string;
+    generatedAt: number;
+  };
+
+  const ONE_HOUR_MS = 60 * 60 * 1000;
+  if (Date.now() - generatedAt > ONE_HOUR_MS) {
+    res.json({valid: false, error: "Code expired"});
+    return;
+  }
+
+  const submittedHash = crypto.createHash("sha256").update(code).digest("hex");
+  res.json({valid: submittedHash === codeHash});
+});
+
+export const generateAuthCode = onCall(async (request) => {
+  if (!request.auth) {
+    throw new HttpsError("unauthenticated", "Must be signed in.");
+  }
+
+  const uid = request.auth.uid;
+  const code = generateAuthCodeString();
+  const codeHash = crypto.createHash("sha256").update(code).digest("hex");
+
+  await getDatabase().ref(`users/${uid}/authCode`).set({
+    codeHash,
+    generatedAt: Date.now(),
+  });
 
   return {code};
 });
