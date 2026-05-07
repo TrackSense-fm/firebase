@@ -367,12 +367,9 @@ export const validateAuthCode = onRequest(async (req, res) => {
     return;
   }
 
-  const {uid, code} = req.query as {uid?: string; code?: string};
-  if (!uid || !code) {
-    res.status(400).json({
-      valid: false,
-      error: "Missing required params: uid, code",
-    });
+  const {code} = req.query as {code?: string};
+  if (!code) {
+    res.status(400).json({valid: false, error: "Missing required param: code"});
     return;
   }
 
@@ -381,26 +378,21 @@ export const validateAuthCode = onRequest(async (req, res) => {
     return;
   }
 
-  const snap = await getDatabase().ref(`users/${uid}/authCode`).get();
+  const submittedHash = crypto.createHash("sha256").update(code).digest("hex");
+  const snap = await getDatabase().ref(`authCodes/${submittedHash}`).get();
   if (!snap.exists()) {
     res.json({valid: false});
     return;
   }
 
-  const {codeHash, generatedAt} = snap.val() as {
-    codeHash: string;
+  const {uid, generatedAt} = snap.val() as {
+    uid: string;
     generatedAt: number;
   };
 
   const ONE_HOUR_MS = 60 * 60 * 1000;
   if (Date.now() - generatedAt > ONE_HOUR_MS) {
     res.json({valid: false, error: "Code expired"});
-    return;
-  }
-
-  const submittedHash = crypto.createHash("sha256").update(code).digest("hex");
-  if (submittedHash !== codeHash) {
-    res.json({valid: false});
     return;
   }
 
@@ -416,11 +408,19 @@ export const generateAuthCode = onCall(async (request) => {
   const uid = request.auth.uid;
   const code = generateAuthCodeString();
   const codeHash = crypto.createHash("sha256").update(code).digest("hex");
+  const generatedAt = Date.now();
 
-  await getDatabase().ref(`users/${uid}/authCode`).set({
-    codeHash,
-    generatedAt: Date.now(),
-  });
+  // Clean up previous code's reverse lookup entry
+  const existing = await getDatabase().ref(`users/${uid}/authCode`).get();
+  if (existing.exists()) {
+    const {codeHash: oldHash} = existing.val() as {codeHash: string};
+    await getDatabase().ref(`authCodes/${oldHash}`).remove();
+  }
+
+  await Promise.all([
+    getDatabase().ref(`users/${uid}/authCode`).set({codeHash, generatedAt}),
+    getDatabase().ref(`authCodes/${codeHash}`).set({uid, generatedAt}),
+  ]);
 
   return {code};
 });
