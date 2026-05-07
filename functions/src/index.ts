@@ -329,6 +329,10 @@ export const createShareCode = onCall(async (request) => {
   return {code};
 });
 
+/**
+ * Generates a random 8-character alphanumeric auth code.
+ * @return {string} The generated code.
+ */
 function generateAuthCodeString(): string {
   let code = "";
   const bytes = crypto.randomBytes(8);
@@ -364,7 +368,10 @@ export const validateAuthCode = onRequest(async (req, res) => {
 
   const {uid, code} = req.query as {uid?: string; code?: string};
   if (!uid || !code) {
-    res.status(400).json({valid: false, error: "Missing required params: uid, code"});
+    res.status(400).json({
+      valid: false,
+      error: "Missing required params: uid, code",
+    });
     return;
   }
 
