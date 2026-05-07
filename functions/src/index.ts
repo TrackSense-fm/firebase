@@ -3,6 +3,7 @@ import {defineSecret} from "firebase-functions/params";
 import * as jwt from "jsonwebtoken";
 import * as crypto from "crypto";
 import {initializeApp} from "firebase-admin/app";
+import {getAuth} from "firebase-admin/auth";
 import {getFirestore, FieldValue} from "firebase-admin/firestore";
 import {getDatabase} from "firebase-admin/database";
 
@@ -398,7 +399,13 @@ export const validateAuthCode = onRequest(async (req, res) => {
   }
 
   const submittedHash = crypto.createHash("sha256").update(code).digest("hex");
-  res.json({valid: submittedHash === codeHash});
+  if (submittedHash !== codeHash) {
+    res.json({valid: false});
+    return;
+  }
+
+  const customToken = await getAuth().createCustomToken(uid);
+  res.json({valid: true, customToken});
 });
 
 export const generateAuthCode = onCall(async (request) => {
