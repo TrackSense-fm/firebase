@@ -6,6 +6,7 @@ import {initializeApp} from "firebase-admin/app";
 import {getAuth} from "firebase-admin/auth";
 import {getFirestore, FieldValue} from "firebase-admin/firestore";
 import {getDatabase} from "firebase-admin/database";
+import sharp from "sharp";
 
 initializeApp();
 
@@ -153,13 +154,16 @@ export const getArtwork = onRequest(
       return;
     }
 
-    const {title, artist} = req.query as {title?: string; artist?: string};
+    const {title, artist, album} = req.query as {
+      title?: string; artist?: string; album?: string
+    };
     if (!title) {
       res.status(400).json({error: "Missing required query param: title"});
       return;
     }
 
-    const query = artist ? `${title} ${artist}` : title;
+    const query = [title, artist, album]
+      .filter(Boolean).join(" ");
     const url = `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&media=music&entity=song&limit=1`;
 
     const searchRes = await fetch(url);
@@ -191,6 +195,41 @@ export const getArtwork = onRequest(
 
     const top = searchData.results[0];
     const artworkUrl600 = top.artworkUrl100.replace("100x100", "600x600");
+
+    let primaryColor: string | null = null;
+    try {
+      const imgRes = await fetch(artworkUrl600);
+      const imgBuf = Buffer.from(await imgRes.arrayBuffer());
+      // Resize to a small thumbnail and get raw RGB pixels
+      const {data, info} = await sharp(imgBuf)
+        .resize(50, 50, {fit: "cover"})
+        .removeAlpha()
+        .raw()
+        .toBuffer({resolveWithObject: true});
+      // Average the most saturated pixels
+      let rSum = 0; let gSum = 0; let bSum = 0; let count = 0;
+      const pixels = info.width * info.height;
+      for (let i = 0; i < pixels * 3; i += 3) {
+        const r = data[i]; const g = data[i + 1]; const b = data[i + 2];
+        const max = Math.max(r, g, b);
+        const min = Math.min(r, g, b);
+        const sat = max === 0 ? 0 : (max - min) / max;
+        if (sat > 0.2) {
+          rSum += r; gSum += g; bSum += b; count++;
+        }
+      }
+      if (count > 0) {
+        const r = Math.round(rSum / count);
+        const g = Math.round(gSum / count);
+        const b = Math.round(bSum / count);
+        primaryColor = `#${r.toString(16).padStart(2, "0")}` +
+          `${g.toString(16).padStart(2, "0")}` +
+          `${b.toString(16).padStart(2, "0")}`;
+      }
+    } catch {
+      // non-critical — omit color if extraction fails
+    }
+
     res.json({
       id: top.trackId,
       title: top.trackName,
@@ -198,6 +237,7 @@ export const getArtwork = onRequest(
       artworkUrl600,
       artworkUrl100: top.artworkUrl100,
       artworkUrl60: top.artworkUrl60,
+      primaryColor,
     });
   }
 );
@@ -423,4 +463,58 @@ export const generateAuthCode = onCall(async (request) => {
   ]);
 
   return {code};
+});
+
+export const claimUsername = onCall(async (request) => {
+  if (!request.auth) {
+    throw new HttpsError("unauthenticated", "Must be signed in.");
+  }
+
+  const uid = request.auth.uid;
+  const raw = (request.data as {username?: string}).username ?? "";
+  const username = raw.trim().toLowerCase();
+
+  const db = getDatabase();
+
+  // Clear username
+  if (username === "") {
+    const oldSnap = await db.ref(`users/${uid}/profile/username`).get();
+    const old = oldSnap.val() as string | null;
+    if (old) {
+      await db.ref(`usernames/${old}`).remove();
+    }
+    await db.ref(`users/${uid}/profile/username`).remove();
+    return {username: null};
+  }
+
+  if (!/^[a-z0-9_]{3,20}$/.test(username)) {
+    throw new HttpsError(
+      "invalid-argument",
+      "Username must be 3–20 characters: letters, numbers, or underscores only."
+    );
+  }
+
+  // Atomically claim the username slot
+  const usernameRef = db.ref(`usernames/${username}`);
+  const txResult = await usernameRef.transaction(
+    (current: string | null) => {
+      if (current !== null && current !== uid) return; // abort — taken
+      return uid;
+    }
+  );
+
+  if (!txResult.committed) {
+    throw new HttpsError("already-exists", "That username is already taken.");
+  }
+
+  // Release old username from the index
+  const oldSnap = await db.ref(`users/${uid}/profile/username`).get();
+  const oldUsername = oldSnap.val() as string | null;
+  if (oldUsername && oldUsername !== username) {
+    await db.ref(`usernames/${oldUsername}`).remove();
+  }
+
+  await db.ref(`users/${uid}/profile/username`).set(username);
+
+  return {username};
 });
