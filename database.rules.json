@@ -1,0 +1,21 @@
+{
+  "rules": {
+    "users": {
+      "$uid": {
+        // Owner has full read/write to all sub-paths.
+        ".read":  "auth != null && auth.uid == $uid",
+        ".write": "auth != null && auth.uid == $uid",
+        // Authenticated guests (share-code visitors) can read the sharing-relevant paths.
+        "queue": {
+          ".read": "auth != null"
+        },
+        "session": {
+          ".read": "auth != null"
+        },
+        "playback": {
+          ".read": "auth != null"
+        }
+      }
+    }
+  }
+}
