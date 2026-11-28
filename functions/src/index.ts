@@ -321,7 +321,7 @@ export const validateShareCode = onRequest(async (req, res) => {
 
   if (req.method === "OPTIONS") {
     res.set("Access-Control-Allow-Methods", "GET");
-    res.set("Access-Control-Allow-Headers", "Content-Type");
+    res.set("Access-Control-Allow-Headers", "Content-Type, Authorization");
     res.status(204).send("");
     return;
   }
@@ -330,6 +330,10 @@ export const validateShareCode = onRequest(async (req, res) => {
     res.status(405).json({valid: false});
     return;
   }
+
+  // The caller's uid is what gets granted access to the owner's queue.
+  const guestUID = await requireAuthedUser(req, res);
+  if (!guestUID) return;
 
   const forwarded = req.headers["x-forwarded-for"] as string | undefined;
   const ip =
@@ -354,9 +358,20 @@ export const validateShareCode = onRequest(async (req, res) => {
   }
 
   const data = snap.data() ?? {};
+  const ownerUID = data.ownerUID as string;
+
+  // Grant this guest read access to the owner's session, playback and
+  // devices for 24 hours (enforced in database.rules.json). The owner
+  // doesn't need a grant for their own data.
+  if (guestUID !== ownerUID) {
+    await getDatabase()
+      .ref(`users/${ownerUID}/guests/${guestUID}`)
+      .set(Date.now());
+  }
+
   res.json({
     valid: true,
-    ownerUID: data.ownerUID as string,
+    ownerUID,
     permissions: data.permissions as string[],
   });
 });
@@ -402,7 +417,11 @@ export const createShareCode = onCall(async (request) => {
 
   await batch.commit();
 
-  await getDatabase().ref(`users/${uid}/shareCode`).set(code);
+  // A new code revokes everyone who joined with the old one.
+  await getDatabase().ref(`users/${uid}`).update({
+    shareCode: code,
+    guests: null,
+  });
 
   return {code};
 });
