@@ -15,10 +15,45 @@ const APPLE_KEY_ID = defineSecret("APPLE_KEY_ID");
 const APPLE_TEAM_ID = defineSecret("APPLE_TEAM_ID");
 const GENIUS_ACCESS_TOKEN = defineSecret("GENIUS_ACCESS_TOKEN");
 
+/**
+ * Verifies the Firebase ID token in the `Authorization: Bearer` header.
+ * Sends a 401 and returns null when the caller is not signed in.
+ * @param {Request} req The incoming request.
+ * @param {Response} res The response, used to reject unauthenticated calls.
+ * @return {Promise<string | null>} The caller's uid, or null if rejected.
+ */
+async function requireAuthedUser(
+  req: Parameters<Parameters<typeof onRequest>[0]>[0],
+  res: Parameters<Parameters<typeof onRequest>[0]>[1],
+): Promise<string | null> {
+  const header = req.headers.authorization ?? "";
+  const match = header.match(/^Bearer (.+)$/);
+  if (!match) {
+    res.status(401).json({error: "Missing ID token"});
+    return null;
+  }
+  try {
+    const decoded = await getAuth().verifyIdToken(match[1]);
+    return decoded.uid;
+  } catch {
+    res.status(401).json({error: "Invalid ID token"});
+    return null;
+  }
+}
+
 export const getMusicToken = onRequest(
   {secrets: [APPLE_PRIVATE_KEY, APPLE_KEY_ID, APPLE_TEAM_ID]},
-  (req, res) => {
+  async (req, res) => {
     res.set("Access-Control-Allow-Origin", "*");
+
+    if (req.method === "OPTIONS") {
+      res.set("Access-Control-Allow-Methods", "GET");
+      res.set("Access-Control-Allow-Headers", "Authorization");
+      res.status(204).send("");
+      return;
+    }
+
+    if (!(await requireAuthedUser(req, res))) return;
 
     const rawKey = APPLE_PRIVATE_KEY.value()
       .replace(/\\n/g, "\n")
@@ -32,7 +67,7 @@ export const getMusicToken = onRequest(
 
     const token = jwt.sign({}, privateKey, {
       algorithm: "ES256",
-      expiresIn: "180d",
+      expiresIn: "7d",
       issuer: APPLE_TEAM_ID.value(),
       header: {alg: "ES256", kid: APPLE_KEY_ID.value()},
     });
@@ -49,10 +84,12 @@ export const getCredits = onRequest(
 
     if (req.method === "OPTIONS") {
       res.set("Access-Control-Allow-Methods", "GET");
-      res.set("Access-Control-Allow-Headers", "Content-Type");
+      res.set("Access-Control-Allow-Headers", "Content-Type, Authorization");
       res.status(204).send("");
       return;
     }
+
+    if (!(await requireAuthedUser(req, res))) return;
 
     const {title, artist} = req.query as {title?: string; artist?: string};
     if (!title) {
