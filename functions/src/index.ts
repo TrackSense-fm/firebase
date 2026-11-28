@@ -1,4 +1,5 @@
 import {onRequest, onCall, HttpsError} from "firebase-functions/v2/https";
+import {onSchedule} from "firebase-functions/v2/scheduler";
 import {defineSecret} from "firebase-functions/params";
 import * as jwt from "jsonwebtoken";
 import * as crypto from "crypto";
@@ -573,4 +574,42 @@ export const claimUsername = onCall(async (request) => {
   await db.ref(`users/${uid}/profile/username`).set(username);
 
   return {username};
+});
+
+const DEVICE_STALE_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+
+/**
+ * Nightly sweep that removes stale entries from `users/{uid}/devices`.
+ * A device is stale if its `lastSeen` is older than DEVICE_STALE_MS (or
+ * missing entirely) and it isn't the user's currently active playback
+ * device.
+ */
+export const pruneStaleDevices = onSchedule("every 24 hours", async () => {
+  const db = getDatabase();
+  const usersSnap = await db.ref("users").once("value");
+  if (!usersSnap.exists()) return;
+
+  const now = Date.now();
+  const updates: Record<string, null> = {};
+
+  usersSnap.forEach((userSnap) => {
+    const devicesSnap = userSnap.child("devices");
+    if (!devicesSnap.exists()) return;
+
+    const activeDevice = userSnap.child("playback/activeDevice").val() as
+      | string
+      | null;
+
+    devicesSnap.forEach((deviceSnap) => {
+      if (deviceSnap.key === activeDevice) return;
+      const lastSeen = deviceSnap.child("lastSeen").val() as number | null;
+      if (lastSeen === null || now - lastSeen > DEVICE_STALE_MS) {
+        updates[`users/${userSnap.key}/devices/${deviceSnap.key}`] = null;
+      }
+    });
+  });
+
+  if (Object.keys(updates).length > 0) {
+    await db.ref().update(updates);
+  }
 });
