@@ -5,26 +5,40 @@
         // Owner has full read/write to all sub-paths.
         ".read":  "auth != null && auth.uid == $uid",
         ".write": "auth != null && auth.uid == $uid",
-        // Authenticated guests (anonymous or custom-token) can read the sharing-relevant paths.
-        "queue": {
-          ".read": "auth != null",
-          // Guests need to write transport commands and claimPlayback.
-          "remoteCommand": {
-            ".write": "auth != null"
-          }
-        },
+
+        // Guest grants: guests/{guestUID} = grant time (ms). Written only by
+        // validateShareCode (Admin SDK bypasses rules) and cleared when the
+        // owner regenerates their share code. A grant lasts 24 hours; the
+        // share page re-validates on every load, which renews it.
+        //
+        // Every guest rule below repeats this check:
+        //   auth != null && root.child('users').child($uid).child('guests').child(auth.uid).val() > now - 86400000
+        "guests": {},
+
         "session": {
-          ".read": "auth != null"
+          ".read": "auth != null && root.child('users').child($uid).child('guests').child(auth.uid).val() > now - 86400000"
         },
         "playback": {
-          ".read": "auth != null"
+          ".read": "auth != null && root.child('users').child($uid).child('guests').child(auth.uid).val() > now - 86400000"
         },
-        // Guests need to read the device list and register their own browser device.
+        // Guests send transport commands (play, pause, skip, ...).
+        "command": {
+          ".write": "auth != null && root.child('users').child($uid).child('guests').child(auth.uid).val() > now - 86400000",
+          ".validate": "!newData.exists() || newData.child('action').isString()"
+        },
+        // Guests read the device list and register their own browser. They
+        // can only create, change or remove web devices, never the owner's
+        // iOS devices.
         "devices": {
-          ".read": "auth != null",
-          ".write": "auth != null"
+          ".read": "auth != null && root.child('users').child($uid).child('guests').child(auth.uid).val() > now - 86400000",
+          "$deviceId": {
+            ".write": "auth != null && root.child('users').child($uid).child('guests').child(auth.uid).val() > now - 86400000 && (!data.exists() || data.child('type').val() === 'web') && (!newData.exists() || newData.child('type').val() === 'web')"
+          }
         }
       }
-    }
+    },
+
+    // Hashed one-time sign-in codes; only Cloud Functions touch these.
+    "authCodes": {}
   }
 }
