@@ -647,6 +647,11 @@ async function staleDevicePaths(uid: string, now: number): Promise<string[]> {
  * Nightly sweep that removes stale entries from `users/{uid}/devices`.
  * Cost scales with the number of users and devices, not with how much
  * listening data each user has.
+ *
+ * NOT DEPLOYED YET. Deploy on its own with
+ * `firebase deploy --only functions:pruneStaleDevices`, trigger it once from
+ * Cloud Scheduler, and check the logs before relying on it. Remove this note
+ * once it's live.
  */
 export const pruneStaleDevices = onSchedule("every 24 hours", async () => {
   const uids = await listUserIDs();

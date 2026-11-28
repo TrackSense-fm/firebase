@@ -1,3 +1,6 @@
+// NOT DEPLOYED YET. Production still runs whatever Storage rules were set
+// before this file existed. Deploy with `firebase deploy --only storage`, then
+// remove this note.
 rules_version = '2';
 
 service firebase.storage {
