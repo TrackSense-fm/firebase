@@ -3,7 +3,11 @@ import {onSchedule} from "firebase-functions/v2/scheduler";
 import {defineSecret} from "firebase-functions/params";
 import * as jwt from "jsonwebtoken";
 import * as crypto from "crypto";
-import {initializeApp} from "firebase-admin/app";
+import {
+  initializeApp,
+  applicationDefault,
+  getApp,
+} from "firebase-admin/app";
 import {getAuth} from "firebase-admin/auth";
 import {getFirestore, FieldValue} from "firebase-admin/firestore";
 import {getDatabase} from "firebase-admin/database";
@@ -577,39 +581,87 @@ export const claimUsername = onCall(async (request) => {
 });
 
 const DEVICE_STALE_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const PRUNE_CONCURRENCY = 25;
+
+/**
+ * Lists the keys under `users` without downloading any user data. The Admin
+ * SDK has no shallow read, so this uses the REST API's `shallow=true`, which
+ * returns `{uid: true, ...}`.
+ * @return {Promise<string[]>} Every user ID in the database.
+ */
+async function listUserIDs(): Promise<string[]> {
+  const url = new URL(getDatabase().ref("users").toString());
+  url.pathname += ".json";
+  url.searchParams.set("shallow", "true");
+
+  let token: string;
+  if (process.env.FIREBASE_DATABASE_EMULATOR_HOST) {
+    // The emulator serves every database from one host, so the ref URL
+    // loses the namespace; it also accepts "owner" as an admin token.
+    const dbURL = new URL(getApp().options.databaseURL ?? "");
+    url.searchParams.set(
+      "ns", dbURL.searchParams.get("ns") ?? dbURL.hostname.split(".")[0]
+    );
+    token = "owner";
+  } else {
+    token = (await applicationDefault().getAccessToken()).access_token;
+  }
+
+  const res = await fetch(url, {headers: {Authorization: `Bearer ${token}`}});
+  if (!res.ok) {
+    throw new Error(`Shallow read of users failed: ${res.status}`);
+  }
+  const body = await res.json() as Record<string, true> | null;
+  return Object.keys(body ?? {});
+}
+
+/**
+ * Finds a user's stale devices: `lastSeen` older than DEVICE_STALE_MS (or
+ * missing) and not the active playback device. Reads only `devices` and
+ * `playback/activeDevice`, never the rest of the user's data.
+ * @param {string} uid The user to check.
+ * @param {number} now The sweep's reference time in ms.
+ * @return {Promise<string[]>} Database paths of the devices to delete.
+ */
+async function staleDevicePaths(uid: string, now: number): Promise<string[]> {
+  const db = getDatabase();
+  const [devicesSnap, activeSnap] = await Promise.all([
+    db.ref(`users/${uid}/devices`).get(),
+    db.ref(`users/${uid}/playback/activeDevice`).get(),
+  ]);
+  if (!devicesSnap.exists()) return [];
+
+  const activeDevice = activeSnap.val() as string | null;
+  const paths: string[] = [];
+  devicesSnap.forEach((deviceSnap) => {
+    if (deviceSnap.key === activeDevice) return;
+    const lastSeen = deviceSnap.child("lastSeen").val() as number | null;
+    if (lastSeen === null || now - lastSeen > DEVICE_STALE_MS) {
+      paths.push(`users/${uid}/devices/${deviceSnap.key}`);
+    }
+  });
+  return paths;
+}
 
 /**
  * Nightly sweep that removes stale entries from `users/{uid}/devices`.
- * A device is stale if its `lastSeen` is older than DEVICE_STALE_MS (or
- * missing entirely) and it isn't the user's currently active playback
- * device.
+ * Cost scales with the number of users and devices, not with how much
+ * listening data each user has.
  */
 export const pruneStaleDevices = onSchedule("every 24 hours", async () => {
-  const db = getDatabase();
-  const usersSnap = await db.ref("users").once("value");
-  if (!usersSnap.exists()) return;
-
+  const uids = await listUserIDs();
   const now = Date.now();
   const updates: Record<string, null> = {};
 
-  usersSnap.forEach((userSnap) => {
-    const devicesSnap = userSnap.child("devices");
-    if (!devicesSnap.exists()) return;
-
-    const activeDevice = userSnap.child("playback/activeDevice").val() as
-      | string
-      | null;
-
-    devicesSnap.forEach((deviceSnap) => {
-      if (deviceSnap.key === activeDevice) return;
-      const lastSeen = deviceSnap.child("lastSeen").val() as number | null;
-      if (lastSeen === null || now - lastSeen > DEVICE_STALE_MS) {
-        updates[`users/${userSnap.key}/devices/${deviceSnap.key}`] = null;
-      }
-    });
-  });
+  for (let i = 0; i < uids.length; i += PRUNE_CONCURRENCY) {
+    const batch = uids.slice(i, i + PRUNE_CONCURRENCY);
+    const results = await Promise.all(
+      batch.map((uid) => staleDevicePaths(uid, now))
+    );
+    for (const path of results.flat()) updates[path] = null;
+  }
 
   if (Object.keys(updates).length > 0) {
-    await db.ref().update(updates);
+    await getDatabase().ref().update(updates);
   }
 });
